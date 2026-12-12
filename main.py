@@ -9,9 +9,17 @@ import wave
 from contextlib import ExitStack
 from pathlib import Path
 
-from twitch_chat import TwitchChat
+from twitch_chat import ChatListener, TwitchChat
 
 ROOT = Path(__file__).resolve().parent
+REQUIRED_SETTINGS = (
+    "OPENAI_API_KEY",
+    "ELEVENLAB_API_KEY",
+    "ELEVENLAB_VOICE_ID",
+    "ACCES_KEY_PORCUPINE",
+    "KEYWORD_PATH_PORCUPINE",
+    "MODEL_PATH_PROCUPINE",
+)
 SYSTEM_PROMPT = """Tu es l'assistant IA de Defend Intelligence, un streamer et youtubeur sur Twitch.
 Réponds de manière drôle, atypique et courte. Quand un utilisateur s'adresse à toi,
 cite d'abord son pseudo et reformule sa demande."""
@@ -90,6 +98,9 @@ def generate_script_gpt(text, messages_prev):
         request_timeout=30,
     )
     reply = response["choices"][0]["message"]["content"]
+    if not isinstance(reply, str) or not reply.strip():
+        raise ValueError("Empty model response")
+    reply = reply.strip()
     history.append({"role": "assistant", "content": reply})
     return reply, [system, *history[-10:]] if len(history) > 11 else history
 
@@ -105,7 +116,10 @@ def main(messages_prev, kind, **kwargs):
         messages_prev = []
     else:
         raise ValueError("Unknown input mode")
-    reply, history = generate_script_gpt(transcription, messages_prev)
+    if not isinstance(transcription, str) or not transcription.strip():
+        print("Aucun texte à traiter. Écoute reprise.")
+        return messages_prev
+    reply, history = generate_script_gpt(transcription.strip(), messages_prev)
     get_generate_audio(reply)
     return history
 
@@ -120,6 +134,18 @@ def get_random_mp3_file(folder_path):
     return random.choice(choices) if choices else None
 
 
+def play_intro():
+    try:
+        introduction = get_random_mp3_file(ROOT / "voix_intro")
+        if introduction:
+            from pydub import AudioSegment
+            from pydub.playback import play
+
+            play(AudioSegment.from_file(str(introduction)))
+    except Exception as error:
+        print(f"Introduction ignorée ({type(error).__name__}).")
+
+
 def listen():
     import openai
     import pvporcupine
@@ -128,6 +154,9 @@ def listen():
     from pvrecorder import PvRecorder
 
     load_dotenv(ROOT / ".env")
+    missing = [key for key in REQUIRED_SETTINGS if not os.getenv(key, "").strip()]
+    if missing:
+        raise SystemExit("Variables manquantes dans .env — " + ", ".join(missing))
     openai.api_key = os.environ["OPENAI_API_KEY"]
     openai.organization = os.getenv("OPENAI_ORG") or None
     set_api_key(os.environ["ELEVENLAB_API_KEY"])
@@ -143,40 +172,24 @@ def listen():
         cleanup.callback(detector.delete)
         recorder = PvRecorder(frame_length=detector.frame_length)
         cleanup.callback(recorder.delete)
-        try:
-            chat = init_twitch()
-        except (OSError, ValueError):
-            print("Twitch indisponible. Le mode vocal reste actif.")
-            chat = None
-        if chat:
-            cleanup.callback(chat.close)
+        chat = ChatListener(init_twitch)
+        chat.start()
+        cleanup.callback(chat.close)
 
         recorder.start()
         cleanup.callback(recorder.stop)
         print("Écoute en cours. Ctrl+C pour quitter.")
         while True:
             detected = detector.process(recorder.read()) == 0
-            message = ""
-            if chat:
-                try:
-                    message = chat.poll()
-                except OSError:
-                    print("Twitch déconnecté. Le mode vocal reste actif.")
-                    chat.close()
-                    chat = None
-            if not detected and (not message or time.monotonic() < next_chat):
+            message = chat.poll(since=next_chat)
+            if not detected and not message:
                 continue
 
             # Release the microphone for PyAudio, and avoid triggering on our own voice.
             recorder.stop()
             try:
                 if detected:
-                    introduction = get_random_mp3_file(ROOT / "voix_intro")
-                    if introduction:
-                        from pydub import AudioSegment
-                        from pydub.playback import play
-
-                        play(AudioSegment.from_file(str(introduction)))
+                    play_intro()
                     history = main(history, kind="vocal")
                 else:
                     next_chat = time.monotonic() + 10
@@ -185,6 +198,8 @@ def listen():
                 print(f"Réponse interrompue ({type(error).__name__}).")
             finally:
                 recorder.start()
+                # Do not bill commands received while another answer was in progress.
+                next_chat = max(next_chat, time.monotonic())
 
 
 if __name__ == "__main__":

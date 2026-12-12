@@ -9,9 +9,10 @@ Les commandes Twitch utilisent un contexte distinct.
 
 ## Installation
 
-1. Créer un environnement virtuel Python. Installer PortAudio et FFmpeg.
+1. Créer un environnement virtuel Python. Installer PortAudio, FFmpeg et
+   le lecteur mpv pour la diffusion audio d’ElevenLabs.
    Sous Debian, les paquets utiles sont `portaudio19-dev`, `libasound2-dev`
-   et `ffmpeg`.
+   ainsi que `ffmpeg` et `mpv`.
 2. Exécuter `python -m pip install -r requirements.txt`.
 3. Copier `.env.example` dans `.env`. Garder les clés hors du dépôt.
 4. Fournir `OPENAI_API_KEY`, `ELEVENLAB_API_KEY` et `ELEVENLAB_VOICE_ID`.
@@ -22,18 +23,28 @@ Les commandes Twitch utilisent un contexte distinct.
    `KEYWORD_PATH_PORCUPINE` et `MODEL_PATH_PROCUPINE`. Ces noms conservent
    l’orthographe historique pour accepter les configurations existantes.
 6. Ajouter éventuellement des introductions MP3 dans `voix_intro/`.
-7. Exécuter `python main.py`. Utiliser Ctrl+C pour arrêter.
+7. Exécuter `python main.py`. Le programme indique au démarrage les variables
+   obligatoires manquantes. Utiliser Ctrl+C pour arrêter.
+
+Une introduction illisible est ignorée. Si Whisper renvoie une transcription
+vide, la génération et la synthèse vocale sont évitées. Une réponse vide du
+modèle ne part pas en synthèse. Après un échec, le microphone reprend l’écoute
+avec l’historique des échanges vocaux terminés.
 
 ## Chat Twitch facultatif
 
 Définir `TOKEN_TWITCH` avec un jeton de lecture du chat et
 `USERNAME_TWITCH` avec le nom de la chaîne. Définir `TWITCH_NICKNAME`
 si le compte du jeton diffère de la chaîne. La connexion IRC utilise TLS.
-En cas de déconnexion, le microphone reste actif. Relancer le programme pour
-rétablir le chat.
+Le chat reste à l’écoute pendant la lecture audio. Une coupure réseau ou une
+demande de reconnexion du serveur déclenche de nouvelles tentatives, espacées
+de 2 à 60 secondes. Le microphone reste actif pendant la reconnexion.
+Si le serveur refuse l’identification, vérifier la configuration et relancer.
 
 La commande `!yomanu ta question` déclenche une réponse orale. Au plus une
-commande est traitée toutes les dix secondes. Les enregistrements temporaires
+commande est traitée toutes les dix secondes. Le mot-clé vocal a priorité.
+Les commandes reçues pendant une réponse ou le délai de dix secondes sont
+ignorées pour éviter de les traiter plus tard. Les enregistrements temporaires
 sont supprimés après transcription. Le traitement transmet du contenu à
 des fournisseurs externes et peut engendrer des frais. Prévenir les participants
 avant de lancer l’assistant.
