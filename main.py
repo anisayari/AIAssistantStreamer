@@ -1,199 +1,194 @@
-#Copyright Anis AYARI (Defend Intelligence)
-#N'oubliez pas de citer le projet d'origine ! Merci !
+# Copyright Anis AYARI (Defend Intelligence)
+# N'oubliez pas de citer le projet d'origine ! Merci !
 
-# IMPORT VARIABLE ENV
-import sounddevice as sd
-import openai
-import pyaudio
-import wave
-from dotenv import load_dotenv , find_dotenv
-from elevenlabs import generate, play, set_api_key, save, stream
-from pydub import AudioSegment
-from pydub.playback import play
-import pvporcupine
-from pvrecorder import PvRecorder
 import os
 import random
-import socket
-import signal
+import tempfile
+import time
+import wave
+from contextlib import ExitStack
+from pathlib import Path
 
+from twitch_chat import TwitchChat
 
-load_dotenv(find_dotenv())
+ROOT = Path(__file__).resolve().parent
+SYSTEM_PROMPT = """Tu es l'assistant IA de Defend Intelligence, un streamer et youtubeur sur Twitch.
+Réponds de manière drôle, atypique et courte. Quand un utilisateur s'adresse à toi,
+cite d'abord son pseudo et reformule sa demande."""
 
-porcupine = pvporcupine.create(
-  access_key=os.getenv('ACCES_KEY_PORCUPINE'),
-  keyword_paths=[os.getenv('KEYWORD_PATH_PORCUPINE')],
-    model_path=os.getenv('MODEL_PATH_PROCUPINE')
-)
-set_api_key(os.getenv('ELEVENLAB_API_KEY'))
-openai.api_key = os.getenv('OPENAI_API_KEY')
-openai.organization = os.getenv('OPENAI_ORG')
-sd.query_devices()
-#FUNCTION WAKE_WORD
 
 def init_twitch():
-    server = 'irc.chat.twitch.tv'
-    port = 6667
-    nickname = 'defendintelligence'
-
-    token = os.getenv('TOKEN_TWITCH')
-    channel = os.getenv('USERNAME_TWITCH')
-
-    sock = socket.socket()
-    sock.connect((server, port))
-
-    sock.send(f"PASS {token}\n".encode('utf-8'))
-    sock.send(f"NICK {nickname}\n".encode('utf-8'))
-    sock.send(f"JOIN #{channel}\n".encode('utf-8'))
-    return sock
-
-def detect_twitch_bot_command(sock):
-    resp = sock.recv(2048).decode('utf-8')
-    print(resp)
-    if resp.startswith('PING'):
-        sock.send("PONG :tmi.twitch.tv\n".encode('utf-8'))
-    elif 'PRIVMSG' in resp and 'wizebot' not in resp and '!yomanu' in resp:
-        user = resp.split('PRIVMSG')[0].split(':')[1].split('!')[0]
-        msg = resp.split('PRIVMSG')[1].split(':')
-        res = msg[1].replace('!yomanu','')
-        return f"L'utilisateur {user} te dit {res}"
-    else:
-        return ''
+    token, channel = os.getenv("TOKEN_TWITCH"), os.getenv("USERNAME_TWITCH")
+    if not token or not channel:
+        return None
+    nickname = os.getenv("TWITCH_NICKNAME") or channel.lstrip("#")
+    return TwitchChat.connect(token, nickname, channel)
 
 
-# FUNCTION REC MIC
-
-#FUNCTION SPEECH TO TEXT (whisper)
 def record_audio(filename, duration=5):
-    #ADD DETECTOR SILENT TO CUT AUDIO AUTOMATICALLY
-    FORMAT = pyaudio.paInt16
-    CHANNELS = 1
-    RATE = 16000
-    CHUNK = 1024
+    import pyaudio
 
+    rate, chunk = 16000, 1024
     audio = pyaudio.PyAudio()
-    stream = audio.open(format=FORMAT, channels=CHANNELS,
-                        rate=RATE, input=True,
-                        frames_per_buffer=CHUNK)
+    try:
+        sample_width = audio.get_sample_size(pyaudio.paInt16)
+        recording = audio.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=rate,
+            input=True,
+            frames_per_buffer=chunk,
+        )
+        try:
+            with wave.open(str(filename), "wb") as target:
+                target.setnchannels(1)
+                target.setsampwidth(sample_width)
+                target.setframerate(rate)
+                remaining = int(duration * rate)
+                while remaining > 0:
+                    count = min(chunk, remaining)
+                    target.writeframesraw(recording.read(count))
+                    remaining -= count
+        finally:
+            recording.close()
+    finally:
+        audio.terminate()
 
-    print("Recording...")
-
-    frames = []
-
-    for _ in range(0, int(RATE / CHUNK * duration)):
-        data = stream.read(CHUNK)
-        frames.append(data)
-
-    print("Finished recording")
-
-    stream.stop_stream()
-    stream.close()
-    audio.terminate()
-
-    with wave.open(filename, 'wb') as wf:
-        wf.setnchannels(CHANNELS)
-        wf.setsampwidth(audio.get_sample_size(FORMAT))
-        wf.setframerate(RATE)
-        wf.writeframes(b''.join(frames))
 
 def transcribe_audio(filename):
-        with open(filename, "rb") as audio_file:
-            transcript = openai.Audio.transcribe("whisper-1", audio_file)
-            return transcript["text"]
+    import openai
 
-#FUNCTION TEXT TO SPEECH (ELEVEN LABS)
-def get_generate_audio(text, name_audio):
-    audio = generate(
-        text=text,
-        voice=os.getenv("ELEVENLAB_VOICE_ID"),
-        model="eleven_multilingual_v1",
-        stream=True
+    with open(filename, "rb") as audio_file:
+        return openai.Audio.transcribe("whisper-1", audio_file, request_timeout=30)[
+            "text"
+        ]
+
+
+def get_generate_audio(text, name_audio=None):
+    from elevenlabs import generate, stream
+
+    stream(
+        generate(
+            text=text,
+            voice=os.environ["ELEVENLAB_VOICE_ID"],
+            model="eleven_multilingual_v1",
+            stream=True,
+        )
     )
-    stream(audio)
 
-#GET REPONSE GPT
-def generate_script_gpt(text,messages_prev):
-    if len(messages_prev) == 0:
-        messages_prev = [
-            {"role": "system", "content": """Tu es l'assistant IA de Defend Intelligence,
-            un streamer et youtuber sur Twitch. Tu dois répondre de manière drôle et atypique, à ce que Defend Intelligence te dis.
-            Dans la mesure du possible tu donneras des réponses assez courtes. 
-            Si un utilisateur te dis quelque chose tu devras lui répondre en citant son pseudo en premier, et en reformulant ce qu'il te demande"""},
 
-            {"role": "user", "content": f"""{text}"""}]
-    else:
-        messages_prev.append({"role": "user", "content": f"""{text}"""})
-    response = openai.ChatCompletion.create(model="gpt-3.5-turbo", max_tokens=150, temperature=1,
-                                            messages=messages_prev)
-    res = response['choices'][0]['message']['content']
-    messages_prev.append({"role": "assistant", "content": f"""{res}"""})
-    if len(messages_prev)> 10:
-        messages_prev = messages_prev[:-10]
-    return res,messages_prev
+def generate_script_gpt(text, messages_prev):
+    import openai
 
-def main(messages_prev,kind,**kwargs):
-    if kind == 'vocal':
-        audio_filename = "recorded_audio.wav"
-        print('1/4 RECORD AUDIO')
-        record_audio(audio_filename)
-        print('2/4 SPEECH TO TEXT')
-        transcription = transcribe_audio(audio_filename)
-        print(transcription)
-        print('3/4 GENERATE SCRIPT GPT')
-    if kind == 'chat':
-        transcription = kwargs.get('text_chat')
+    system = {"role": "system", "content": SYSTEM_PROMPT}
+    history = [system, *messages_prev[1:][-10:], {"role": "user", "content": text}]
+    response = openai.ChatCompletion.create(
+        model=os.getenv("OPENAI_MODEL") or "gpt-3.5-turbo",
+        max_tokens=150,
+        temperature=1,
+        messages=history,
+        request_timeout=30,
+    )
+    reply = response["choices"][0]["message"]["content"]
+    history.append({"role": "assistant", "content": reply})
+    return reply, [system, *history[-10:]] if len(history) > 11 else history
+
+
+def main(messages_prev, kind, **kwargs):
+    if kind == "vocal":
+        with tempfile.TemporaryDirectory() as folder:
+            filename = Path(folder) / "recording.wav"
+            record_audio(filename)
+            transcription = transcribe_audio(filename)
+    elif kind == "chat":
+        transcription = kwargs["text_chat"]
         messages_prev = []
-    res, messages_prev = generate_script_gpt(transcription,messages_prev)
-    print('4/4 TEXT TO SPEECH')
-    get_generate_audio(res,'output_elevenlabs')
-    print("4/5 READING AUDIO GENERATED")
-    if kind == 'vocal':
-        return messages_prev
+    else:
+        raise ValueError("Unknown input mode")
+    reply, history = generate_script_gpt(transcription, messages_prev)
+    get_generate_audio(reply)
+    return history
+
 
 def get_random_mp3_file(folder_path):
-    mp3_files = [file for file in os.listdir(folder_path) if file.endswith(".mp3")]
-    if not mp3_files:
+    folder = Path(folder_path)
+    if not folder.is_dir():
         return None
-    random_file = random.choice(mp3_files)
-    return os.path.join(folder_path, random_file)
+    choices = [
+        f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".mp3"
+    ]
+    return random.choice(choices) if choices else None
 
-def signal_handler(signal, frame):
-    print("\nProgramme terminé.")
-    sock.close()
-    recorder.stop()
-    exit(0)
+
+def listen():
+    import openai
+    import pvporcupine
+    from dotenv import load_dotenv
+    from elevenlabs import set_api_key
+    from pvrecorder import PvRecorder
+
+    load_dotenv(ROOT / ".env")
+    openai.api_key = os.environ["OPENAI_API_KEY"]
+    openai.organization = os.getenv("OPENAI_ORG") or None
+    set_api_key(os.environ["ELEVENLAB_API_KEY"])
+    history = []
+    next_chat = 0
+
+    with ExitStack() as cleanup:
+        detector = pvporcupine.create(
+            access_key=os.environ["ACCES_KEY_PORCUPINE"],
+            keyword_paths=[os.environ["KEYWORD_PATH_PORCUPINE"]],
+            model_path=os.environ["MODEL_PATH_PROCUPINE"],
+        )
+        cleanup.callback(detector.delete)
+        recorder = PvRecorder(frame_length=detector.frame_length)
+        cleanup.callback(recorder.delete)
+        try:
+            chat = init_twitch()
+        except (OSError, ValueError):
+            print("Twitch indisponible. Le mode vocal reste actif.")
+            chat = None
+        if chat:
+            cleanup.callback(chat.close)
+
+        recorder.start()
+        cleanup.callback(recorder.stop)
+        print("Écoute en cours. Ctrl+C pour quitter.")
+        while True:
+            detected = detector.process(recorder.read()) == 0
+            message = ""
+            if chat:
+                try:
+                    message = chat.poll()
+                except OSError:
+                    print("Twitch déconnecté. Le mode vocal reste actif.")
+                    chat.close()
+                    chat = None
+            if not detected and (not message or time.monotonic() < next_chat):
+                continue
+
+            # Release the microphone for PyAudio, and avoid triggering on our own voice.
+            recorder.stop()
+            try:
+                if detected:
+                    introduction = get_random_mp3_file(ROOT / "voix_intro")
+                    if introduction:
+                        from pydub import AudioSegment
+                        from pydub.playback import play
+
+                        play(AudioSegment.from_file(str(introduction)))
+                    history = main(history, kind="vocal")
+                else:
+                    next_chat = time.monotonic() + 10
+                    main([], kind="chat", text_chat=message)
+            except Exception as error:
+                print(f"Réponse interrompue ({type(error).__name__}).")
+            finally:
+                recorder.start()
+
 
 if __name__ == "__main__":
-    messages_prev = []
-    print('LISTENING...')
-    recorder = PvRecorder(
-        frame_length=porcupine.frame_length)
-    recorder.start()
-    sock = init_twitch()
-    print('Listening ... (press Ctrl+C to exit)')
-    timer=300
-    message = ''
-    signal.signal(signal.SIGINT, signal_handler)
-
-    while True:
-        if timer > 0:
-            timer -= 1
-        pcm = recorder.read()
-        keyword_index = porcupine.process(pcm)
-        print(keyword_index)
-        print('TIMER:',timer)
-        if timer == 0:
-            message = detect_twitch_bot_command(sock)
-            print(f'MESSAGE SENT TO BOT : {message}')
-        if keyword_index == 0 or (len(message) > 0 and timer ==0):
-            print('DETECTED !!!')
-            if keyword_index ==0:
-                song = AudioSegment.from_file(get_random_mp3_file('voix_intro'))
-                play(song)
-                messages_prev = main(messages_prev, kind='vocal')
-            elif len(message) > 0:
-                main(messages_prev, kind='chat',text_chat=message)
-                timer = 300
-                keyword_index = -1
-
-#ADD TWITCH LIVE
+    try:
+        listen()
+    except KeyboardInterrupt:
+        print("Programme terminé.")
